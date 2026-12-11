@@ -533,14 +533,14 @@ class MusicService :
         }
         songUrlCache[key] = CachedStreamUrl(
             url = url,
-            expiresAtMs = now + expiresInSeconds * 1000L,
+            expiresAtMs = PlaybackHttpDiagnostics.computeConservativeExpiryMs(url, expiresInSeconds, now),
             clientName = clientName,
             userAgent = userAgent,
         )
     }
 
-    // Flag to bypass cache when quality changes - forces fresh stream fetch
-    private val bypassCacheForQualityChange = mutableSetOf<String>()
+    // Flag to bypass cache when quality changes or 403 recovery forces fresh fetch
+    private val bypassCacheForQualityChange: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     // Enhanced error tracking for strict retry management
     private var currentMediaIdRetryCount = mutableMapOf<String, Int>()
@@ -1697,7 +1697,7 @@ class MusicService :
                 }
 
                 // Check if already in cache or downloaded
-                val cached = songUrlCache[effKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }
+                val cached = songUrlCache[effKey]?.takeIf { PlaybackHttpDiagnostics.isUrlUsable(it.expiresAtMs) }
                 if (cached != null) continue
                 val streamCacheHit = playbackStreamCacheRepository.getValidStream(resolvedMediaId, effProvider, audioQuality.name)
                 if (streamCacheHit != null) {
@@ -3480,6 +3480,10 @@ class MusicService :
         incrementRetryCount(mediaId)
         val mappedTargetId = lastResolvedRawToTargetId[mediaId]
         val wasFresh = lastResolvedStreamOrigin[mediaId] == StreamOrigin.FRESH_RESOLUTION
+        val failedClient = lastResolvedClientName[mediaId] ?: lastResolvedSafeMeta[mediaId]?.clientParam
+        if (!failedClient.isNullOrBlank()) {
+            YTPlayerUtils.recordClientPlaybackFailure(mappedTargetId ?: mediaId, failedClient)
+        }
 
         // Force bypass of L1/L2 cache on next resolution so an async DB invalidation
         // can never race with player.prepare() and return the same failing URL.
@@ -3918,7 +3922,7 @@ class MusicService :
                     return@Factory spec
                 }
 
-                songUrlCache[effKey]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let { cached ->
+                songUrlCache[effKey]?.takeIf { PlaybackHttpDiagnostics.isUrlUsable(it.expiresAtMs) }?.let { cached ->
                     val cachedUrl = cached.url
                     val safeMeta = PlaybackHttpDiagnostics.extractSafeStreamMeta(cachedUrl)
                     val resolvedClient = cached.clientName ?: safeMeta.clientParam
@@ -3984,6 +3988,14 @@ class MusicService :
                 }.getOrElse { throwable ->
                     when (throwable) {
                         is PlaybackException -> throw throwable
+
+                        is YTPlayerUtils.AllClientsFailedException -> {
+                            throw PlaybackException(
+                                throwable.message ?: getString(R.string.error_unknown),
+                                throwable,
+                                PlaybackException.ERROR_CODE_REMOTE_ERROR
+                            )
+                        }
 
                         is java.net.ConnectException, is java.net.UnknownHostException -> {
                             throw PlaybackException(
@@ -4067,7 +4079,8 @@ class MusicService :
                 scope.launch(Dispatchers.IO) { recoverSong(mediaId, nonNullPlayback) }
 
                 // Clear bypass flag now that we've fetched fresh stream
-                if (bypassCacheForQualityChange.remove(mediaId)) {
+                if (bypassCacheForQualityChange.remove(mediaId) || bypassCacheForQualityChange.remove(rawMediaId)) {
+                    bypassCacheForQualityChange.remove(rawMediaId)
                     Timber.tag("MusicService").d("Cleared bypass cache flag for $mediaId after fresh fetch")
                 }
 

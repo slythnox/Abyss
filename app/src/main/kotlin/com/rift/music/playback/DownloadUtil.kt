@@ -183,7 +183,7 @@ constructor(
             // was "<", which paired with the expiry being stored as a bare duration
             // (see below) meant a cached URL was reused forever, long past the point
             // where YouTube stopped serving it, and never re-resolved.
-            songUrlCache[mediaId]?.takeIf { it.expiresAtMs > System.currentTimeMillis() }?.let { cached ->
+            songUrlCache[mediaId]?.takeIf { PlaybackHttpDiagnostics.isUrlUsable(it.expiresAtMs) }?.let { cached ->
                 val userAgent = PlaybackHttpDiagnostics.resolveUserAgentForStream(cached.url, cached.userAgent)
                 val builder = dataSpec.buildUpon().setUri(cached.url.toUri())
                 if (userAgent != null) {
@@ -334,7 +334,7 @@ constructor(
             // stored it this way; this one was ~6h past the epoch, i.e. always stale.
             songUrlCache[mediaId] = CachedStreamUrl(
                 url = streamUrl,
-                expiresAtMs = System.currentTimeMillis() + (playbackData.streamExpiresInSeconds * 1000L),
+                expiresAtMs = PlaybackHttpDiagnostics.computeConservativeExpiryMs(streamUrl, playbackData.streamExpiresInSeconds),
                 clientName = playbackData.clientName,
                 userAgent = playbackData.userAgent,
             )

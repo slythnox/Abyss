@@ -62,6 +62,108 @@ object YTPlayerUtils {
     private const val logTag = "YTPlayerUtils"
     private const val TAG = "YTPlayerUtils"
 
+    private const val CLIENT_FAILURE_TTL_MS = 10 * 60 * 1000L
+    internal const val MAX_TRACKED_FAILED_VIDEOS = 200
+    private val failureMapLock = Any()
+    private val failedClientsByVideo = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<String, Long>>()
+
+    /**
+     * Records that [clientName] failed during actual ExoPlayer playback (e.g. HTTP 403/410)
+     * for [videoId], so subsequent retries skip that client for [CLIENT_FAILURE_TTL_MS].
+     * Strictly bounds tracked videos to [MAX_TRACKED_FAILED_VIDEOS], pruning expired entries
+     * first and evicting the oldest entries if capacity is still exhausted.
+     */
+    fun recordClientPlaybackFailure(
+        videoId: String,
+        clientName: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (videoId.isBlank() || clientName.isBlank()) return
+        synchronized(failureMapLock) {
+            pruneExpiredFailuresLocked(nowMs)
+            if (!failedClientsByVideo.containsKey(videoId)) {
+                while (failedClientsByVideo.size >= MAX_TRACKED_FAILED_VIDEOS) {
+                    val oldestKey = failedClientsByVideo.entries
+                        .minByOrNull { entry -> entry.value.values.maxOrNull() ?: 0L }
+                        ?.key ?: break
+                    failedClientsByVideo.remove(oldestKey)
+                }
+            }
+            val map = failedClientsByVideo.getOrPut(videoId) {
+                java.util.concurrent.ConcurrentHashMap()
+            }
+            map[clientName] = nowMs + CLIENT_FAILURE_TTL_MS
+        }
+        Timber.tag(TAG).i("Recorded playback failure for videoId=$videoId client=$clientName (cooldown=${CLIENT_FAILURE_TTL_MS / 1000}s)")
+    }
+
+    fun isClientFailedForVideo(
+        videoId: String,
+        clientName: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val map = failedClientsByVideo[videoId] ?: return false
+        val until = map[clientName] ?: return false
+        if (until <= nowMs) {
+            synchronized(failureMapLock) {
+                val current = map[clientName]
+                if (current != null && current <= nowMs) {
+                    map.remove(clientName)
+                    if (map.isEmpty()) {
+                        failedClientsByVideo.remove(videoId, map)
+                    }
+                }
+            }
+            return false
+        }
+        return true
+    }
+
+    fun clearClientPlaybackFailures(videoId: String) {
+        synchronized(failureMapLock) {
+            failedClientsByVideo.remove(videoId)
+        }
+    }
+
+    internal fun trackedFailedVideoCount(): Int = failedClientsByVideo.size
+
+    internal fun clearAllClientPlaybackFailures() {
+        synchronized(failureMapLock) {
+            failedClientsByVideo.clear()
+        }
+    }
+
+    class AllClientsFailedException(
+        val videoId: String,
+        val failedClientCount: Int,
+    ) : IllegalStateException(
+        "All playback clients recently failed for this track ($failedClientCount clients in cooldown for $videoId)"
+    )
+
+    internal fun ensurePlaybackClientAvailable(
+        videoId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val allFailed = allStreamClients.all { client ->
+            isClientFailedForVideo(videoId, client.clientName, nowMs)
+        }
+        if (allFailed) {
+            Timber.tag(logTag).e("All ${allStreamClients.size} playback clients are within failure cooldown for videoId=$videoId")
+            throw AllClientsFailedException(videoId, allStreamClients.size)
+        }
+    }
+
+    private fun pruneExpiredFailuresLocked(nowMs: Long) {
+        val iterator = failedClientsByVideo.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            entry.value.entries.removeIf { it.value <= nowMs }
+            if (entry.value.isEmpty()) {
+                iterator.remove()
+            }
+        }
+    }
+
     internal val httpClient: OkHttpClient = OkHttpClient.Builder()
         .dns(object : Dns {
             override fun lookup(hostname: String): List<InetAddress> {
@@ -246,6 +348,7 @@ object YTPlayerUtils {
     ): Result<PlaybackData> = runCatching {
         Timber.tag(logTag).d("Fetching player response for videoId: $videoId, playlistId: $playlistId")
         PlaybackLogManager.log(PlaybackLogLevel.INFO, "Resolving playback data", "Video: $videoId")
+        ensurePlaybackClientAvailable(videoId)
         // Check if this is an uploaded/privately owned track
         val isUploadedTrack = playlistId == "MLPT" || playlistId?.contains("MLPT") == true
 
@@ -441,6 +544,9 @@ object YTPlayerUtils {
             else -> -1
         }
 
+        var attemptedAnyClient = false
+        var skippedFailedClients = 0
+
         for (clientIndex in (startIndex until STREAM_FALLBACK_CLIENTS.size)) {
             // reset for each client
             format = null
@@ -451,12 +557,24 @@ object YTPlayerUtils {
             val client: YouTubeClient
             if (clientIndex == -1) {
                 // try with streams from main client first (use retry response if available)
+                val candidateClient = usedAgeRestrictedClient ?: MAIN_CLIENT
+                if (isClientFailedForVideo(videoId, candidateClient.clientName)) {
+                    skippedFailedClients++
+                    Timber.tag(logTag).d("Skipping MAIN_CLIENT ${candidateClient.clientName} (recent playback failure for $videoId)")
+                    continue
+                }
+                attemptedAnyClient = true
                 client = MAIN_CLIENT
                 streamPlayerResponse = retryMainPlayerResponse ?: mainPlayerResponse
                 Timber.tag(logTag).d("Trying stream from MAIN_CLIENT: ${client.clientName}")
             } else {
                 // after main client use fallback clients
                 client = STREAM_FALLBACK_CLIENTS[clientIndex]
+                if (isClientFailedForVideo(videoId, client.clientName)) {
+                    skippedFailedClients++
+                    Timber.tag(logTag).d("Skipping fallback client ${client.clientName} (recent playback failure for $videoId)")
+                    continue
+                }
                 Timber.tag(logTag).d("Trying fallback client ${clientIndex + 1}/${STREAM_FALLBACK_CLIENTS.size}: ${client.clientName}")
                 PlaybackLogManager.log(PlaybackLogLevel.DEBUG, "Trying fallback [${clientIndex + 1}/${STREAM_FALLBACK_CLIENTS.size}]", client.clientName)
 
@@ -465,6 +583,7 @@ object YTPlayerUtils {
                     Timber.tag(logTag).d("Skipping client ${client.clientName} - requires login but user is not logged in")
                     continue
                 }
+                attemptedAnyClient = true
 
                 // Lazily generate PoToken for fallback web clients if we haven't already
                 if (client.useWebPoTokens && poToken == null && sessionId != null) {
@@ -631,6 +750,11 @@ object YTPlayerUtils {
             }
         }
 
+        if (!attemptedAnyClient && skippedFailedClients > 0) {
+            Timber.tag(logTag).e("All $skippedFailedClients playback clients are within failure cooldown for videoId=$videoId")
+            throw AllClientsFailedException(videoId, skippedFailedClients)
+        }
+
         if (streamPlayerResponse == null) {
             Timber.tag(logTag).e("Bad stream player response - all clients failed")
             if (BuildConfig.DEBUG && isUploadedTrack) {
@@ -767,7 +891,11 @@ object YTPlayerUtils {
      * If this returns true the url is likely to work.
      * If this returns false the url might cause an error during playback.
      */
-    private fun validateStatus(url: String, client: YouTubeClient? = null): Boolean {
+    internal fun validateStatus(
+        url: String,
+        client: YouTubeClient? = null,
+        probeHttpClient: OkHttpClient = httpClient,
+    ): Boolean {
         Timber.tag(logTag).d("Validating stream URL status")
         try {
             val userAgent = client?.userAgent ?: YouTubeClient.USER_AGENT_WEB
@@ -780,18 +908,20 @@ object YTPlayerUtils {
             // Do NOT add Cookie header — googlevideo.com CDN rejects account cookies with 403.
             // Stream URLs are already authenticated via signed URL parameters.
 
-            val response = httpClient.newCall(requestBuilder.build()).execute()
+            val response = probeHttpClient.newCall(requestBuilder.build()).execute()
             response.use {
-                val isSuccessful = it.isSuccessful || it.code == 206
+                val contentType = it.header("Content-Type")?.lowercase()
+                val isTextError = contentType != null && contentType.startsWith("text/")
+                val isSuccessful = (it.isSuccessful || it.code == 206) && !isTextError
                 val safeHost = try { java.net.URI(url).host ?: "unknown" } catch (_: Exception) { "unknown" }
                 Timber.tag(logTag).d(
-                    "Stream URL validation: status=${it.code}, client=${client?.clientName ?: "WEB"}, host=$safeHost, ok=$isSuccessful"
+                    "Stream URL validation: status=${it.code}, ct=$contentType, client=${client?.clientName ?: "WEB"}, host=$safeHost, ok=$isSuccessful"
                 )
                 if (!isSuccessful) {
                     PlaybackLogManager.log(
                         PlaybackLogLevel.WARNING,
                         "Stream validation failed (HTTP ${it.code})",
-                        "client=${client?.clientName ?: "WEB"}, host=$safeHost"
+                        "client=${client?.clientName ?: "WEB"}, host=$safeHost, ct=$contentType"
                     )
                 }
                 return isSuccessful

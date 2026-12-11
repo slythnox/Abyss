@@ -52,6 +52,12 @@ class PlaybackHttpDiagnosticsTest {
             PlaybackHttpDiagnostics.resolveUserAgentForStream(externalUrl),
         )
 
+        val externalProxyWithCParam = "https://proxy.example.com/videoplayback?c=IOS&expire=1765000000"
+        assertNull(
+            "Non-YouTube proxy URLs must not inherit YouTube User-Agent even if c= param is present",
+            PlaybackHttpDiagnostics.resolveUserAgentForStream(externalProxyWithCParam),
+        )
+
         val ytUrlWithoutClient = "https://rr1---sn-example.googlevideo.com/videoplayback?expire=1765000000"
         val ytUa = PlaybackHttpDiagnostics.resolveUserAgentForStream(ytUrlWithoutClient)
         assertNotNull(ytUa)
@@ -173,5 +179,16 @@ class PlaybackHttpDiagnosticsTest {
         assertFalse(PlaybackHttpDiagnostics.isLocalMediaId("spotify:3n3Ppam7vgaVa1iaRUc9Lp"))
         assertFalse(PlaybackHttpDiagnostics.isLocalMediaId(null))
         assertFalse(PlaybackHttpDiagnostics.isLocalMediaId("  "))
+    }
+
+    @Test
+    fun `computeConservativeExpiryMs and isUrlUsable enforce URL expire and safety margin`() {
+        val nowMs = 1_700_000_000_000L
+        val shortUrl = "https://rr1---sn-example.googlevideo.com/videoplayback?expire=1700000120"
+        val expiryMs = PlaybackHttpDiagnostics.computeConservativeExpiryMs(shortUrl, expiresInSeconds = 21600, nowMs = nowMs)
+        assertEquals(1_700_000_120_000L, expiryMs)
+
+        assertTrue(PlaybackHttpDiagnostics.isUrlUsable(expiryMs, safetyMarginMs = 60_000L, nowMs = nowMs))
+        assertFalse(PlaybackHttpDiagnostics.isUrlUsable(expiryMs, safetyMarginMs = 60_000L, nowMs = nowMs + 60_000L))
     }
 }

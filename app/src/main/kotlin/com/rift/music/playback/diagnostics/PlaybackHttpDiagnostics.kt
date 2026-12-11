@@ -107,10 +107,6 @@ object PlaybackHttpDiagnostics {
         if (!explicitUserAgent.isNullOrBlank()) {
             return explicitUserAgent
         }
-        val clientParam = extractQueryParam(streamUrl, "c")
-        if (!clientParam.isNullOrBlank()) {
-            CLIENT_USER_AGENT_MAP[clientParam]?.let { return it }
-        }
         val host = try {
             URI(streamUrl).host?.lowercase().orEmpty()
         } catch (_: Exception) {
@@ -120,11 +116,14 @@ object PlaybackHttpDiagnostics {
             host.endsWith(".googlevideo.com") ||
             host == "youtube.com" ||
             host.endsWith(".youtube.com")
-        return if (isYouTubeHost || !clientParam.isNullOrBlank()) {
-            YouTubeClient.USER_AGENT_WEB
-        } else {
-            null
+        if (!isYouTubeHost) {
+            return null
         }
+        val clientParam = extractQueryParam(streamUrl, "c")
+        if (!clientParam.isNullOrBlank()) {
+            CLIENT_USER_AGENT_MAP[clientParam]?.let { return it }
+        }
+        return YouTubeClient.USER_AGENT_WEB
     }
 
     /**
@@ -223,4 +222,29 @@ object PlaybackHttpDiagnostics {
             null
         }
     }
+
+    const val DEFAULT_L1_SAFETY_MARGIN_MS = 60_000L
+
+    /**
+     * Computes a conservative L1 cache expiry timestamp using the URL's ground-truth
+     * `expire=` parameter when present, falling back to `nowMs + expiresInSeconds * 1000L`.
+     */
+    fun computeConservativeExpiryMs(
+        streamUrl: String,
+        expiresInSeconds: Int,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Long {
+        val urlExpiryMs = extractQueryParam(streamUrl, "expire")?.toLongOrNull()?.let { it * 1000L }
+        val durationExpiryMs = nowMs + (expiresInSeconds.coerceAtLeast(0) * 1000L)
+        return if (urlExpiryMs != null) minOf(urlExpiryMs, durationExpiryMs) else durationExpiryMs
+    }
+
+    /**
+     * Returns true only when [expiresAtMs] is still beyond [safetyMarginMs] in the future.
+     */
+    fun isUrlUsable(
+        expiresAtMs: Long,
+        safetyMarginMs: Long = DEFAULT_L1_SAFETY_MARGIN_MS,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = expiresAtMs > (nowMs + safetyMarginMs)
 }
